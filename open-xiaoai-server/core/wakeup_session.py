@@ -115,7 +115,17 @@ class WakeupSessionManager:
 
         # Reset the routing key and start a fresh HA conversation on each wakeup,
         # so paths that don't call set_ha_agent_id() always use the default agent.
-        HAManager.reset_session()
+        #
+        # 但**不能**在 HA 连续对话进行中重置：音箱原生 ASR 会在对话过程中
+        # 照常上报识别结果（小爱自身的语音服务仍在跑），那些事件也会走到
+        # 这里。若此时把路由切回默认 agent，后面几轮就会用错的 agent，并且
+        # 按新的会话键找不到原来的 conversation_id —— 表现就是"多轮对话
+        # 说到一半就丢上下文"。
+        ha_conversation_active = bool(
+            self._ha_controller and self._ha_controller.is_active()
+        )
+        if not ha_conversation_active:
+            HAManager.reset_session()
 
         if kws:
             kws.pause()

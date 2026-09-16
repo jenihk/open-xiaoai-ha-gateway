@@ -186,6 +186,11 @@ APP_CONFIG = {
             "conversation.hai_mian_bao_bao": "zh_male_liangsangmengzai_uranus_bigtts",
             "conversation.ni_hao_xiao_wei": "zh_female_vv_uranus_bigtts",
         },
+        # 多轮上下文保留时长（秒）：同一个 agent 的 conversation_id 在这个
+        # 时长内会被复用，所以重新唤醒音箱不会"失忆"（上一轮说的话还在）。
+        # 超过该时长没有对话则下一轮开启新会话，避免上下文无限增长。
+        # 设为 0 或负数表示永不过期。
+        "conversation_idle_seconds": 600,
         # 追加到每条发送给 HA 的消息末尾的提示词
         "rule_prompt": "注意：将结果处理成纯文字版，不要返回任何 markdown 格式，也不要包含任何代码块，并将字数控制在100字以内",
     },

@@ -243,16 +243,7 @@ class HAAssistConversationController:
         # rule_prompt is appended inside send_with_status().
         response, continue_conv = await self.backend.send_with_status(text)
         if response is None:
-            # 注意：HA 可能已经执行了这条指令（如开灯成功但云端模型没
-            # 返回文字），所以这里不自动重发，避免"开关类"指令被执行两次。
-            logger.warning(
-                f"No response from {self.BACKEND_NAME} "
-                "(指令可能已执行，请确认设备状态后再让用户重说)",
-                module=self.LOG_MODULE,
-            )
-            speaker = get_speaker()
-            if speaker:
-                await speaker.play(text="抱歉，我没收到回复，请再说一遍")
+            await self._handle_empty_response()
             return "continue"
 
         # 5. Stop recording → TTS → Notify → Start recording → Ready to listen.
@@ -293,15 +284,7 @@ class HAAssistConversationController:
         # rule_prompt is appended inside send_with_status().
         response, continue_conv = await self.backend.send_with_status(text)
         if response is None:
-            # 同上：指令可能已执行，不自动重发。
-            logger.warning(
-                f"No response from {self.BACKEND_NAME} "
-                "(指令可能已执行，请确认设备状态后再让用户重说)",
-                module=self.LOG_MODULE,
-            )
-            speaker = get_speaker()
-            if speaker:
-                await speaker.play(text="抱歉，我没收到回复，请再说一遍")
+            await self._handle_empty_response()
             return "continue"
 
         await self._stop_recording()
@@ -323,6 +306,34 @@ class HAAssistConversationController:
         return "continue"
 
     # ---- VAD integration ----
+
+    async def _handle_empty_response(self) -> None:
+        """HA 没有给出回复时，按失败原因给出不同提示。
+
+        - ``request_failed``：请求根本没送到 HA（超时 / 连不上 / agent_id
+          配置错误），指令一定没有执行，所以提示"连不上"而不是"再说一遍"。
+        - ``no_speech``：HA 返回 200 但没有语音文本（例如云端模型已经执行
+          了动作却没说话）。这种情况**不能**自动重发，否则开关类指令会被
+          执行两次。
+        """
+        speaker = get_speaker()
+        if getattr(self.backend, "last_error_kind", None) == "request_failed":
+            logger.error(
+                f"{self.BACKEND_NAME} 请求失败，本条指令未送达 "
+                "（详见上面的 HA 错误日志）",
+                module=self.LOG_MODULE,
+            )
+            if speaker:
+                await speaker.play(text="抱歉，连不上语音助手")
+            return
+
+        logger.warning(
+            f"No response from {self.BACKEND_NAME} "
+            "(指令可能已执行，请确认设备状态后再让用户重说)",
+            module=self.LOG_MODULE,
+        )
+        if speaker:
+            await speaker.play(text="抱歉，我没收到回复，请再说一遍")
 
     async def _wait_for_speech(self, vad) -> bytes | None:
         """Use VAD to detect speech and collect the complete utterance.

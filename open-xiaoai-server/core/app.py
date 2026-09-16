@@ -110,6 +110,11 @@ class MainApp:
         # Initialize Home Assistant integration
         if self._enable_ha:
             HAManager.initialize_from_config()
+            # 校验配置里的 agent_id 是否真的存在于 HA（写错时运行期只会看到
+            # HTTP 400 invalid agent ID，很难定位），异步执行、不阻断启动。
+            asyncio.run_coroutine_threadsafe(
+                HAManager.verify_agent_routes(), self.loop
+            )
 
         # Start API Server if enabled
         if self._enable_api_server:
