@@ -1,27 +1,46 @@
+import threading
 import uuid
 from typing import Any, Callable, ClassVar, Optional
 
 
 class __GlobalStream:
+    """麦克风音频的多路分发器。
+
+    `input()` 由 Rust 原生回调线程调用（on_input_data），而 VAD / KWS 各自的
+    检测线程会通过 `MyStream.start_stream()/stop_stream()` 注册或注销自己。
+    两侧不是同一个线程，所以 readers 表必须加锁：否则会在遍历时被并发删除，
+    抛 `RuntimeError: dictionary changed size during iteration`，导致这一帧
+    音频（有时是连续多帧）被丢弃。
+    """
+
     def __init__(self):
         self.readers = {}
         self.on_output_data = None
+        self._lock = threading.RLock()
 
     def register_reader(self, reader):
-        if reader.id not in self.readers:
-            self.readers[reader.id] = reader
+        with self._lock:
+            if reader.id not in self.readers:
+                self.readers[reader.id] = reader
 
     def unregister_reader(self, reader) -> None:
-        if reader.id in self.readers:
-            del self.readers[reader.id]
+        with self._lock:
+            self.readers.pop(reader.id, None)
+
+    def snapshot(self) -> list:
+        """返回当前 reader 列表快照（在锁内完成）。"""
+        with self._lock:
+            return list(self.readers.values())
 
     def input(self, data: bytes) -> None:
-        for key in self.readers:
-            self.readers[key].input(data)
+        # 先在锁内取快照，再在锁外分发，避免持锁执行下游逻辑。
+        for reader in self.snapshot():
+            reader.input(data)
 
     def output(self, frames: bytes) -> None:
-        if self.on_output_data:
-            self.on_output_data(frames)
+        callback = self.on_output_data
+        if callback:
+            callback(frames)
 
 
 GlobalStream = __GlobalStream()
@@ -49,6 +68,8 @@ class MyStream:
 
         self.input_bytes = bytearray()
         self._read_offset = 0
+        # 写入方是 Rust 回调线程，读取方是 VAD / KWS 检测线程
+        self._buffer_lock = threading.Lock()
 
         if start:
             self.start_stream()
@@ -67,8 +88,9 @@ class MyStream:
         which makes read() skip freshly-arrived audio until the buffer refills
         past the stale offset — corrupting every capture after the first.
         """
-        self.input_bytes.clear()
-        self._read_offset = 0
+        with self._buffer_lock:
+            self.input_bytes.clear()
+            self._read_offset = 0
 
     def start_stream(self) -> None:
         if not self._is_active:
@@ -95,34 +117,40 @@ class MyStream:
             return
 
         if len(data) > 0:
-            self.input_bytes.extend(data)
+            with self._buffer_lock:
+                self.input_bytes.extend(data)
 
     def read(self, num_frames=None, exception_on_overflow=False) -> bytes:
-        if num_frames is None:
-            data = bytes(self.input_bytes)
-            self.input_bytes.clear()
-            self._read_offset = 0
+        # 整个读取过程持锁：写入方来自另一个线程，bytearray 的
+        # extend() / del 切片并非线程安全，无保护时会读到撕裂的数据。
+        with self._buffer_lock:
+            if num_frames is None:
+                data = bytes(self.input_bytes)
+                self.input_bytes.clear()
+                self._read_offset = 0
+                return data
+
+            bytes_needed = num_frames * 2
+            if (
+                not self._is_input
+                or not self._is_active
+                # 达不到预期长度时，返回空字节，等待下一次读取
+                or len(self.input_bytes) - self._read_offset < bytes_needed
+            ):
+                return bytes([])
+
+            # 偏移读：只取需要的部分，不删除剩余数据
+            data = bytes(
+                self.input_bytes[self._read_offset:self._read_offset + bytes_needed]
+            )
+            self._read_offset += bytes_needed
+
+            # 延迟回收：累积偏移超过阈值才批量清理已读数据
+            if self._read_offset > 262144:
+                del self.input_bytes[:self._read_offset]
+                self._read_offset = 0
+
             return data
-
-        bytes_needed = num_frames * 2
-        if (
-            not self._is_input
-            or not self._is_active
-            # 达不到预期长度时，返回空字节，等待下一次读取
-            or len(self.input_bytes) - self._read_offset < bytes_needed
-        ):
-            return bytes([])
-
-        # 偏移读：只取需要的部分，不删除剩余数据
-        data = bytes(self.input_bytes[self._read_offset:self._read_offset + bytes_needed])
-        self._read_offset += bytes_needed
-
-        # 延迟回收：累积偏移超过阈值才批量清理已读数据
-        if self._read_offset > 262144:
-            del self.input_bytes[:self._read_offset]
-            self._read_offset = 0
-
-        return data
 
 
 class MyAudio:
