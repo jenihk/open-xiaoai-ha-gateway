@@ -12,10 +12,19 @@ use pyo3::types::PyString;
 use pyo3::Python;
 use serde_json::json;
 use std::env;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{accept_async, accept_hdr_async};
 
 pub struct AppServer;
+
+/// WebSocket Ping 间隔。对端（tungstenite）会自动回 Pong。
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 读空闲超时：超过这段时间没有收到任何帧（含 Ping 触发的 Pong）就认为
+/// 连接已死，断开后回到 accept 循环等待音箱重连。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Check if audio input is enabled via environment variable.
 /// Supports: "true"/"false", "1"/"0", "yes"/"no", etc.
@@ -112,7 +121,12 @@ impl AppServer {
         };
         crate::pylog!("[AppServer] ✅ 已连接: {:?}", addr);
         AppServer::init(ws_stream).await;
-        if let Err(e) = MessageManager::instance().process_messages().await {
+        // 带空闲超时读取：音箱悄悄掉线（无 FIN/RST）时，旧连接不会永远挂住
+        // accept 循环，否则音箱重连也会被挡在门外，只能重启服务端。
+        if let Err(e) = MessageManager::instance()
+            .process_messages_with_idle_timeout(Some(IDLE_TIMEOUT))
+            .await
+        {
             crate::pylog!("[AppServer] ❌ 消息处理异常: {}", e);
         }
         AppServer::dispose().await;
@@ -136,10 +150,31 @@ impl AppServer {
             let _ = test().await;
         });
         TaskManager::instance().add("test", test).await;
+
+        // 心跳：定期发 Ping，对端自动回 Pong，这些 Pong 会刷新
+        // process_messages 的空闲超时。没有心跳的话，正常的空闲连接和已经
+        // 死掉的连接在读取端完全一样，无法区分。
+        let keepalive = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PING_INTERVAL);
+            // interval 的第一次 tick 会立即返回，先消费掉
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if MessageManager::instance()
+                    .send(Message::Ping(Bytes::new()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        TaskManager::instance().add("keepalive", keepalive).await;
     }
 
     async fn dispose() {
         MessageManager::instance().dispose().await;
+        TaskManager::instance().dispose("keepalive").await;
         TaskManager::instance().dispose("test").await;
     }
 }
@@ -154,7 +189,11 @@ async fn on_stream(stream: Stream) -> Result<(), AppError> {
     match tag.as_str() {
         "record" => {
             let data = Python::with_gil(|py| PyBytes::new(py, &bytes).into());
-            PythonManager::instance().call_fn("on_input_data", Some(data))?;
+            // 音频回调里的 Python 异常只应丢掉这一帧。这里显式记录，避免
+            // 出错时完全没有日志（上层调用点是 `let _ =`，错误会被丢弃）。
+            if let Err(e) = PythonManager::instance().call_fn("on_input_data", Some(data)) {
+                crate::pylog_error!("[AppServer] on_input_data 回调异常: {}", e);
+            }
         }
         _ => {}
     }
@@ -164,6 +203,8 @@ async fn on_stream(stream: Stream) -> Result<(), AppError> {
 async fn on_event(event: Event) -> Result<(), AppError> {
     let event_json = serde_json::to_string(&event)?;
     let data = Python::with_gil(|py| PyString::new(py, &event_json).into());
-    PythonManager::instance().call_fn("on_event", Some(data))?;
+    if let Err(e) = PythonManager::instance().call_fn("on_event", Some(data)) {
+        crate::pylog_error!("[AppServer] on_event 回调异常: {}", e);
+    }
     Ok(())
 }

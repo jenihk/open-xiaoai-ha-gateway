@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
+use tokio::time::{timeout, Duration};
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
@@ -117,6 +118,22 @@ impl MessageManager {
     }
 
     pub async fn process_messages(&self) -> Result<(), AppError> {
+        self.process_messages_with_idle_timeout(None).await
+    }
+
+    /// 读取消息直到对端关闭连接。
+    ///
+    /// `idle_timeout` 非空时，只要在该时长内一个字节都没收到就判定连接已死
+    /// 并断开。服务端用它回收"半开"连接：音箱 Wi-Fi 抖动或设备重启时，TCP
+    /// 未必立刻收到 FIN/RST，读操作会一直挂住；而服务端同一时刻只处理一个
+    /// 连接（见 `AppServer::run`），挂死的旧连接会让音箱再也连不上——表现
+    /// 就是突然掉线、必须重启服务端才能恢复。
+    ///
+    /// 配合服务端定期发出的 Ping（对端会自动回 Pong），正常连接不会误判。
+    pub async fn process_messages_with_idle_timeout(
+        &self,
+        idle_timeout: Option<Duration>,
+    ) -> Result<(), AppError> {
         if self.reader.lock().await.is_none() {
             return Err("WebSocket reader is not initialized".into());
         }
@@ -126,8 +143,20 @@ impl MessageManager {
                 let mut reader = self.reader.lock().await;
                 match reader.as_mut() {
                     None => break,
-                    Some(WsReader::Client(reader)) => reader.next().await,
-                    Some(WsReader::Server(reader)) => reader.next().await,
+                    Some(WsReader::Client(reader)) => match idle_timeout {
+                        Some(idle) => match timeout(idle, reader.next()).await {
+                            Ok(msg) => msg,
+                            Err(_) => return Err(idle_timeout_error(idle)),
+                        },
+                        None => reader.next().await,
+                    },
+                    Some(WsReader::Server(reader)) => match idle_timeout {
+                        Some(idle) => match timeout(idle, reader.next()).await {
+                            Ok(msg) => msg,
+                            Err(_) => return Err(idle_timeout_error(idle)),
+                        },
+                        None => reader.next().await,
+                    },
                 }
             };
             match next_msg {
@@ -200,4 +229,13 @@ impl MessageManager {
         TaskManager::instance().add("MessageManager", task).await;
         Ok(())
     }
+}
+
+/// 空闲超时对应的错误（对端长时间没有任何消息，视为连接已死）。
+fn idle_timeout_error(idle: Duration) -> AppError {
+    format!(
+        "idle timeout: no message from peer for {}s (connection considered dead)",
+        idle.as_secs()
+    )
+    .into()
 }
